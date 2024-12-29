@@ -7,20 +7,27 @@ import (
 	"tiger-server/internal/handler"
 	"tiger-server/internal/service"
 
-	"github.com/cloudwego/hertz/pkg/app/server"
+	hertz "github.com/cloudwego/hertz/pkg/app/server"
 	"github.com/cloudwego/netpoll"
 )
 
 func main() {
-	// 创建连接管理器
-	connManager := sync.Map{}
-	// 创建 NAT 管理器
-	natManager := service.NewNatManager()
+	// 创建监控器
+	monitor := service.NewMonitor()
 
-	// 创建 netpoll 服务器处理长连接
-	eventLoop, err := netpoll.NewEventLoop(
+	// 创建 NAT 管理器
+	natManager := service.NewNatManager(monitor)
+
+	// 创建指标收集器
+	metrics := service.NewMetricsCollector()
+
+	// 创建连接管理器
+	var connManager sync.Map
+
+	// 创建服务器
+	server, err := netpoll.NewEventLoop(
 		func(ctx context.Context, conn netpoll.Connection) error {
-			return handler.HandleConnection(ctx, conn, &connManager, natManager)
+			return handler.HandleConnection(ctx, conn, &connManager, natManager, monitor, metrics)
 		},
 	)
 	if err != nil {
@@ -28,12 +35,12 @@ func main() {
 	}
 
 	// 创建 Hertz HTTP 服务器
-	h := server.Default(
-		server.WithHostPorts(":8080"),
+	h := hertz.Default(
+		hertz.WithHostPorts(":8080"),
 	)
 
 	// 创建 HTTP 处理器
-	httpHandler := handler.NewHTTPHandler(natManager)
+	httpHandler := handler.NewHTTPHandler(natManager, monitor)
 
 	// 注册 HTTP 路由
 	h.GET("/api/clients", httpHandler.HandleGetClients)
@@ -50,14 +57,27 @@ func main() {
 	h.GET("/api/clients/:clientId/status", httpHandler.HandleGetClientStatus)
 	h.GET("/api/groups/:groupId/status", httpHandler.HandleGetGroupStatus)
 
+	// 创建监控处理器
+	monitorHandler := handler.NewMonitorHandler(monitor)
+
+	// 添加监控路由
+	h.GET("/api/metrics/api", monitorHandler.HandleGetAPIMetrics)
+	h.GET("/api/metrics/resource/:clientId", monitorHandler.HandleGetResourceMetrics)
+
+	// 创建指标处理器
+	metricsHandler := handler.NewMetricsHandler(metrics)
+
+	// 添加指标路由
+	h.GET("/api/metrics/performance", metricsHandler.HandleGetMetrics)
+
 	// 启动 netpoll 服务器
 	go func() {
-		listener, err := netpoll.CreateListener("tcp", ":5600")
+		listener, err := netpoll.CreateListener("tcp", ":6600")
 		if err != nil {
 			panic(err)
 		}
-		log.Printf("🚀 TCP server starting on :5600")
-		if err := eventLoop.Serve(listener); err != nil {
+		log.Printf("🚀 TCP server starting on :6600")
+		if err := server.Serve(listener); err != nil {
 			panic(err)
 		}
 	}()

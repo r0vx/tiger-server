@@ -1,0 +1,212 @@
+package pool
+
+import (
+	"fmt"
+	"sync"
+	"tiger-server/internal/model"
+	"time"
+)
+
+// ConnectionPool 连接池管理器
+type ConnectionPool struct {
+	// 活跃连接池
+	activeConns sync.Map // map[string]model.Connection
+
+	// 空闲连接池
+	idleConns sync.Map // map[string][]model.Connection
+
+	// 连接池配置
+	config PoolConfig
+
+	// 连接统计
+	stats PoolStats
+
+	mu sync.RWMutex
+}
+
+// PoolConfig 连接池配置
+type PoolConfig struct {
+	MaxActive   int           // 最大活跃连接数
+	MaxIdle     int           // 最大空闲连接数
+	IdleTimeout time.Duration // 空闲超时时间
+	MaxLifetime time.Duration // 连接最大生命周期
+	WaitTimeout time.Duration // 等待超时时间
+}
+
+// PoolStats 连接池统计
+type PoolStats struct {
+	ActiveCount   int64 // 当前活跃连接数
+	IdleCount     int64 // 当前空闲连接数
+	WaitCount     int64 // 等待获取连接的次数
+	WaitDuration  int64 // 等待获取连接的总时长
+	TimeoutCount  int64 // 获取连接超时的次数
+	MaxActiveTime int64 // 最大活跃时间
+}
+
+// NewConnectionPool 创建连接池
+func NewConnectionPool(config PoolConfig) *ConnectionPool {
+	return &ConnectionPool{
+		config: config,
+	}
+}
+
+// Get 获取连接
+func (p *ConnectionPool) Get(clientID string) (model.Connection, error) {
+	// 先尝试从空闲池获取
+	if conn := p.getIdleConn(clientID); conn != nil {
+		return conn, nil
+	}
+
+	// 检查活跃连接数是否达到上限
+	if p.stats.ActiveCount >= int64(p.config.MaxActive) {
+		// 等待可用连接
+		return p.waitForConn(clientID)
+	}
+
+	// 创建新连接
+	return p.createConn(clientID)
+}
+
+// Put 归还连接
+func (p *ConnectionPool) Put(conn model.Connection) {
+	clientID := conn.GetClientID()
+
+	// 检查连接是否可以重用
+	if !p.isConnReusable(conn) {
+		conn.Close()
+		p.decrementActive()
+		return
+	}
+
+	// 如果空闲连接达到上限，直接关闭
+	if p.stats.IdleCount >= int64(p.config.MaxIdle) {
+		conn.Close()
+		p.decrementActive()
+		return
+	}
+
+	// 加入空闲池
+	p.putIdleConn(clientID, conn)
+}
+
+// Close 关闭连接池
+func (p *ConnectionPool) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// 关闭所有空闲连接
+	p.idleConns.Range(func(key, value interface{}) bool {
+		conns := value.([]model.Connection)
+		for _, conn := range conns {
+			conn.Close()
+		}
+		return true
+	})
+
+	// 关闭所有活跃连接
+	p.activeConns.Range(func(key, value interface{}) bool {
+		conn := value.(model.Connection)
+		conn.Close()
+		return true
+	})
+}
+
+// getIdleConn 从空闲池获取连接
+func (p *ConnectionPool) getIdleConn(clientID string) model.Connection {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// 获取客户端的空闲连接列表
+	if value, ok := p.idleConns.Load(clientID); ok {
+		conns := value.([]model.Connection)
+		if len(conns) > 0 {
+			// 获取最后一个连接
+			conn := conns[len(conns)-1]
+			// 更新空闲连接列表
+			conns = conns[:len(conns)-1]
+			if len(conns) > 0 {
+				p.idleConns.Store(clientID, conns)
+			} else {
+				p.idleConns.Delete(clientID)
+			}
+			// 更新统计信息
+			p.stats.IdleCount--
+			p.stats.ActiveCount++
+			return conn
+		}
+	}
+	return nil
+}
+
+// waitForConn 等待可用连接
+func (p *ConnectionPool) waitForConn(clientID string) (model.Connection, error) {
+	timeout := time.After(p.config.WaitTimeout)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	p.stats.WaitCount++
+	start := time.Now()
+
+	for {
+		select {
+		case <-timeout:
+			p.stats.TimeoutCount++
+			return nil, fmt.Errorf("connection pool timeout")
+		case <-ticker.C:
+			if conn := p.getIdleConn(clientID); conn != nil {
+				p.stats.WaitDuration += time.Since(start).Milliseconds()
+				return conn, nil
+			}
+			if p.stats.ActiveCount < int64(p.config.MaxActive) {
+				return p.createConn(clientID)
+			}
+		}
+	}
+}
+
+// createConn 创建新连接
+func (p *ConnectionPool) createConn(clientID string) (model.Connection, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// 再次检查活跃连接数
+	if p.stats.ActiveCount >= int64(p.config.MaxActive) {
+		return nil, fmt.Errorf("connection pool is full")
+	}
+
+	// TODO: 实际的连接创建逻辑
+	// 这里需要实现实际创建连接的逻辑
+	// conn := NewConnection(...)
+
+	p.stats.ActiveCount++
+	return nil, fmt.Errorf("not implemented")
+}
+
+// isConnReusable 检查连接是否可以重用
+func (p *ConnectionPool) isConnReusable(conn model.Connection) bool {
+	// TODO: 实现连接可用性检查
+	return true
+}
+
+// putIdleConn 将连接放入空闲池
+func (p *ConnectionPool) putIdleConn(clientID string, conn model.Connection) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var conns []model.Connection
+	if value, ok := p.idleConns.Load(clientID); ok {
+		conns = value.([]model.Connection)
+	}
+	conns = append(conns, conn)
+	p.idleConns.Store(clientID, conns)
+
+	p.stats.IdleCount++
+	p.stats.ActiveCount--
+}
+
+// decrementActive 减少活跃连接计数
+func (p *ConnectionPool) decrementActive() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stats.ActiveCount--
+}

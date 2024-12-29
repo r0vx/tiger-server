@@ -4,27 +4,37 @@ import (
 	"fmt"
 	"sync"
 	"tiger-server/internal/model"
+	"tiger-server/internal/service/pool"
 	"time"
 )
 
 type NatManager struct {
 	// 按 clientID 索引连接
-	clients sync.Map // map[string]model.Connection
-	// 按 groupID 索引客户端列表
-	groups sync.Map // map[string]map[string]model.Connection
-	// 按 tag 索引客户端列表
-	tags sync.Map // map[string]map[string]model.Connection
-	// 按 clientID 索引 NAT 映射
+	pool        *pool.ConnectionPool
+	clients     sync.Map // map[string]model.Connection
+	groups      sync.Map // map[string]map[string]model.Connection
+	tags        sync.Map // map[string]map[string]model.Connection
 	natMappings sync.Map // map[string]*model.NatMapping
-	mu          sync.RWMutex
+	monitor     *Monitor
 }
 
-func NewNatManager() *NatManager {
-	return &NatManager{}
+func NewNatManager(monitor *Monitor) *NatManager {
+	return &NatManager{
+		pool: pool.NewConnectionPool(pool.PoolConfig{
+			MaxActive:   100,
+			MaxIdle:     10,
+			IdleTimeout: time.Minute * 5,
+			MaxLifetime: time.Hour,
+			WaitTimeout: time.Second * 30,
+		}),
+		monitor: monitor,
+	}
 }
 
 func (m *NatManager) RegisterClient(clientID string, groupID string, tags []string, conn model.Connection) {
-	// 保存客户端连接
+	// 将连接放入连接池
+	m.pool.Put(conn)
+	// 保存到 clients 映射
 	m.clients.Store(clientID, conn)
 
 	// 添加到分组
@@ -87,10 +97,11 @@ func (m *NatManager) RemoveClient(clientID string) {
 
 // 根据不同条件查找客户端
 func (m *NatManager) GetClientByID(clientID string) model.Connection {
-	if conn, ok := m.clients.Load(clientID); ok {
-		return conn.(model.Connection)
+	conn, err := m.pool.Get(clientID)
+	if err != nil {
+		return nil
 	}
-	return nil
+	return conn
 }
 
 func (m *NatManager) GetClientsByGroup(groupID string) []model.Connection {
