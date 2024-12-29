@@ -16,6 +16,7 @@ type NatManager struct {
 	tags sync.Map // map[string]map[string]model.Connection
 	// 按 clientID 索引 NAT 映射
 	natMappings sync.Map // map[string]*model.NatMapping
+	mu          sync.RWMutex
 }
 
 func NewNatManager() *NatManager {
@@ -172,4 +173,17 @@ func (m *NatManager) GetAllGroups() ([]*model.Group, error) {
 		return true
 	})
 	return groups, nil
+}
+
+func (m *NatManager) GetClientByGroup(group string) model.Connection {
+	if groupInterface, ok := m.groups.Load(group); ok {
+		clients := groupInterface.(map[string]model.Connection)
+		// 返回第一个在线的客户端
+		for _, client := range clients {
+			if client.GetStatus() != nil && client.GetStatus().Online {
+				return client
+			}
+		}
+	}
+	return nil
 }
