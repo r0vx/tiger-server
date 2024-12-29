@@ -1,8 +1,10 @@
 package service
 
 import (
+	"fmt"
 	"sync"
 	"tiger-server/internal/model"
+	"time"
 )
 
 type NatManager struct {
@@ -12,6 +14,8 @@ type NatManager struct {
 	groups sync.Map // map[string]map[string]model.Connection
 	// 按 tag 索引客户端列表
 	tags sync.Map // map[string]map[string]model.Connection
+	// 按 clientID 索引 NAT 映射
+	natMappings sync.Map // map[string]*model.NatMapping
 }
 
 func NewNatManager() *NatManager {
@@ -106,4 +110,66 @@ func (m *NatManager) GetClientsByTag(tag string) []model.Connection {
 		}
 	}
 	return result
+}
+
+func (m *NatManager) UpdateNatMapping(clientID string, mapping *model.NatMapping) {
+	m.natMappings.Store(clientID, mapping)
+}
+
+func (m *NatManager) GetNatMapping(clientID string) *model.NatMapping {
+	if mapping, ok := m.natMappings.Load(clientID); ok {
+		return mapping.(*model.NatMapping)
+	}
+	return nil
+}
+
+// ForEachClient 遍历所有客户端
+func (m *NatManager) ForEachClient(f func(client model.Connection) bool) {
+	m.clients.Range(func(key, value interface{}) bool {
+		return f(value.(model.Connection))
+	})
+}
+
+func (m *NatManager) CreateGroup(group *model.Group) error {
+	if _, ok := m.groups.Load(group.ID); ok {
+		return fmt.Errorf("group already exists: %s", group.ID)
+	}
+	now := time.Now()
+	group.CreateTime = now
+	group.UpdateTime = now
+	m.groups.Store(group.ID, group)
+	return nil
+}
+
+func (m *NatManager) DeleteGroup(groupID string) error {
+	if _, ok := m.groups.Load(groupID); !ok {
+		return fmt.Errorf("group not found: %s", groupID)
+	}
+	m.groups.Delete(groupID)
+	return nil
+}
+
+func (m *NatManager) UpdateGroup(group *model.Group) error {
+	if _, ok := m.groups.Load(group.ID); !ok {
+		return fmt.Errorf("group not found: %s", group.ID)
+	}
+	group.UpdateTime = time.Now()
+	m.groups.Store(group.ID, group)
+	return nil
+}
+
+func (m *NatManager) GetGroup(groupID string) (*model.Group, error) {
+	if value, ok := m.groups.Load(groupID); ok {
+		return value.(*model.Group), nil
+	}
+	return nil, fmt.Errorf("group not found: %s", groupID)
+}
+
+func (m *NatManager) GetAllGroups() ([]*model.Group, error) {
+	var groups []*model.Group
+	m.groups.Range(func(key, value interface{}) bool {
+		groups = append(groups, value.(*model.Group))
+		return true
+	})
+	return groups, nil
 }

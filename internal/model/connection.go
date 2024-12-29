@@ -6,4 +6,7 @@ type Connection interface {
 	GetGroupID() string
 	GetTags() []string
 	SendMessage(msgType byte, serialNumber uint64, data interface{}) error
+	GetRemoteIP() string
+	GetRemotePort() int
+	GetStatus() *ClientStatus
 }

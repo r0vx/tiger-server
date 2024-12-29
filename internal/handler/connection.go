@@ -5,8 +5,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"net"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
 
+	"tiger-server/internal/model"
+	"tiger-server/internal/retry"
 	"tiger-server/internal/service"
 
 	"github.com/bytedance/sonic"
@@ -14,14 +20,18 @@ import (
 )
 
 type Connection struct {
-	conn       netpoll.Connection
-	remoteIP   string
-	mu         sync.RWMutex
-	clientID   string
-	groupID    string
-	tags       []string
-	handshaked bool
-	natManager *service.NatManager
+	conn        netpoll.Connection
+	remoteIP    string
+	remotePort  int
+	mu          sync.RWMutex
+	clientID    string
+	groupID     string
+	tags        []string
+	handshaked  bool
+	natManager  *service.NatManager
+	status      *model.ClientStatus
+	statusMu    sync.RWMutex
+	retryConfig *retry.RetryConfig
 }
 
 // OnRequest 处理读事件
@@ -41,7 +51,7 @@ func (c *Connection) OnRequest(ctx context.Context, conn netpoll.Connection) err
 	defer reader.Release()
 
 	// 读取总长度
-	lenData, err := reader.Next(4)
+	lenData, err := c.readWithRetry(reader, 4)
 	if err != nil {
 		return err
 	}
@@ -58,8 +68,8 @@ func (c *Connection) OnRequest(ctx context.Context, conn netpoll.Connection) err
 		return nil // 等待更多数据
 	}
 
-	// 读取消息类型 (1字节)
-	typeData, err := reader.Next(1)
+	// 读取消息类型
+	typeData, err := c.readWithRetry(reader, 1)
 	if err != nil {
 		return err
 	}
@@ -107,17 +117,26 @@ func (c *Connection) processMessage(msgType byte, serialNumber uint64, uri strin
 	case 1: // REGISTER
 		log.Printf("📝 Register message from %s", c.remoteIP)
 		c.mu.Lock()
-		// 使用 uri 作为 clientID
-		c.clientID = uri
+		// 解析 clientId@groupId 格式
+		parts := strings.Split(uri, "@")
+		if len(parts) == 2 {
+			c.clientID = parts[0]
+			c.groupID = parts[1]
+		} else {
+			c.clientID = uri
+		}
 		c.handshaked = true
 		c.mu.Unlock()
 
+		// 初始化客户端状态
+		c.initStatus()
+
 		// 注册到 NAT 管理器
-		c.natManager.RegisterClient(c.clientID, "", nil, c)
+		c.natManager.RegisterClient(c.clientID, c.groupID, nil, c)
 
 		log.Printf("🤝 Sending register response to %s", c.remoteIP)
 		// 发送注册响应
-		err := c.sendResponse(msgType, serialNumber, map[string]interface{}{
+		err := c.sendWithRetry(msgType, serialNumber, map[string]interface{}{
 			"status":  200,
 			"message": "success",
 		})
@@ -126,9 +145,62 @@ func (c *Connection) processMessage(msgType byte, serialNumber uint64, uri strin
 		}
 		return err
 	case 2: // INVOKE
-		log.Printf("🔄 Invoke message from %s", c.remoteIP)
+		log.Printf("🔄 Invoke message from %s, target: %s", c.remoteIP, uri)
+		// 解析调用请求
+		var invokeReq struct {
+			Method string      `json:"method"`
+			Params interface{} `json:"params"`
+		}
+		if err := sonic.Unmarshal(data, &invokeReq); err != nil {
+			return c.sendResponse(msgType, serialNumber, map[string]interface{}{
+				"status": 400,
+				"error":  "invalid request format",
+			})
+		}
+
+		// 查找目标客户端
+		targetClient := c.natManager.GetClientByID(uri)
+		if targetClient == nil {
+			return c.sendResponse(msgType, serialNumber, map[string]interface{}{
+				"status": 404,
+				"error":  "target client not found",
+			})
+		}
+
+		// 转发请求给目标客户端
+		return targetClient.SendMessage(msgType, serialNumber, map[string]interface{}{
+			"method": invokeReq.Method,
+			"params": invokeReq.Params,
+			"from":   c.clientID,
+		})
+	case 6: // NAT_PUNCH
+		log.Printf("🔨 NAT punch request from %s to %s", c.remoteIP, uri)
+		// 解析打洞请求
+		var punchReq model.NatPunchRequest
+		if err := sonic.Unmarshal(data, &punchReq); err != nil {
+			return err
+		}
+
+		// 查找目标客户端
+		targetClient := c.natManager.GetClientByID(punchReq.TargetID)
+		if targetClient == nil {
+			return c.sendResponse(msgType, serialNumber, map[string]interface{}{
+				"status":  404,
+				"message": "target client not found",
+			})
+		}
+
+		// 发送打洞响应
+		return c.sendResponse(msgType, serialNumber, &model.NatPunchResponse{
+			Status:     200,
+			Message:    "success",
+			TargetIP:   targetClient.GetRemoteIP(),
+			TargetPort: targetClient.GetRemotePort(),
+		})
 	case 7: // HEARTBEAT
 		log.Printf("💓 Heartbeat from %s", c.remoteIP)
+		// 更新心跳时间
+		c.updateHeartbeat()
 	default:
 		log.Printf("❓ Unknown message type %d from %s", msgType, c.remoteIP)
 	}
@@ -233,4 +305,98 @@ func (c *Connection) GetTags() []string {
 
 func (c *Connection) SendMessage(msgType byte, serialNumber uint64, data interface{}) error {
 	return c.sendResponse(msgType, serialNumber, data)
+}
+
+// GetRemoteIP 获取远程 IP
+func (c *Connection) GetRemoteIP() string {
+	return c.remoteIP
+}
+
+// GetRemotePort 获取远程端口
+func (c *Connection) GetRemotePort() int {
+	_, portStr, _ := net.SplitHostPort(c.conn.RemoteAddr().String())
+	port, _ := strconv.Atoi(portStr)
+	return port
+}
+
+func (c *Connection) initStatus() {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
+
+	c.status = &model.ClientStatus{
+		ClientID:      c.clientID,
+		GroupID:       c.groupID,
+		Online:        true,
+		ConnectTime:   time.Now().Unix(),
+		IP:            c.remoteIP,
+		LastHeartbeat: time.Now().Unix(),
+	}
+}
+
+func (c *Connection) updateHeartbeat() {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
+	c.status.LastHeartbeat = time.Now().Unix()
+}
+
+func (c *Connection) GetStatus() *model.ClientStatus {
+	c.statusMu.RLock()
+	defer c.statusMu.RUnlock()
+	return c.status
+}
+
+// readWithRetry 带重试的读取
+func (c *Connection) readWithRetry(reader netpoll.Reader, size int) ([]byte, error) {
+	var retries int
+	for {
+		data, err := reader.Next(size)
+		if err == nil {
+			return data, nil
+		}
+
+		// 判断错误类型
+		if isTemporaryError(err) && retries < c.retryConfig.MaxRetries {
+			retries++
+			log.Printf("⚠️ Retry reading: %d/%d", retries, c.retryConfig.MaxRetries)
+			time.Sleep(c.retryConfig.Backoff(retries))
+			continue
+		}
+		return nil, err
+	}
+}
+
+// sendWithRetry 带重试的发送
+func (c *Connection) sendWithRetry(msgType byte, serialNumber uint64, data interface{}) error {
+	var retries int
+	for {
+		err := c.sendResponse(msgType, serialNumber, data)
+		if err == nil {
+			return nil
+		}
+
+		// 判断错误类型
+		if isNetworkError(err) && retries < c.retryConfig.MaxRetries {
+			retries++
+			log.Printf("⚠️ Retry sending: %d/%d", retries, c.retryConfig.MaxRetries)
+			time.Sleep(c.retryConfig.Backoff(retries))
+			continue
+		}
+		return err
+	}
+}
+
+// isTemporaryError 判断是否为临时错误
+func isTemporaryError(err error) bool {
+	if ne, ok := err.(net.Error); ok {
+		return ne.Temporary()
+	}
+	return false
+}
+
+// isNetworkError 判断是否为网络错误
+func isNetworkError(err error) bool {
+	if _, ok := err.(net.Error); ok {
+		return true
+	}
+	return false
 }
