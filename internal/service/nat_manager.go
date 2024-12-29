@@ -198,3 +198,21 @@ func (m *NatManager) GetClientByGroup(group string) model.Connection {
 	}
 	return nil
 }
+
+// HandleClientDisconnect 处理客户端断开连接
+func (m *NatManager) HandleClientDisconnect(clientID string) {
+	// 从连接池中移除
+	if client, ok := m.clients.LoadAndDelete(clientID); ok {
+		if conn, ok := client.(model.Connection); ok {
+			conn.Close()
+		}
+	}
+
+	// 从分组中移除
+	m.groups.Range(func(key, value interface{}) bool {
+		if group, ok := value.(map[string]model.Connection); ok {
+			delete(group, clientID)
+		}
+		return true
+	})
+}
