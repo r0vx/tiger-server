@@ -4,21 +4,15 @@ import "time"
 
 // ClientStatus 定义客户端状态
 type ClientStatus struct {
-	ClientID      string `json:"clientId"`
-	GroupID       string `json:"groupId"`
-	Online        bool   `json:"online"`
-	LastHeartbeat int64  `json:"lastHeartbeat"`
-	ConnectTime   int64  `json:"connectTime"`
-	IP            string `json:"ip"`
-	Version       string `json:"version"`
-	SystemInfo    struct {
-		OS       string  `json:"os"`
-		Arch     string  `json:"arch"`
-		Memory   int64   `json:"memory"`
-		CPUUsage float64 `json:"cpuUsage"`
-	} `json:"systemInfo"`
-	DisconnectTime int64 `json:"disconnectTime,omitempty"` // 断开连接时间
-	LastOnlineTime int64 `json:"lastOnlineTime,omitempty"` // 最后在线时间
+	ClientID       string `json:"clientId"`
+	GroupID        string `json:"groupId"`
+	Online         bool   `json:"online"`
+	LastHeartbeat  int64  `json:"lastHeartbeat"`
+	ConnectTime    int64  `json:"connectTime"`
+	IP             string `json:"ip"`
+	Version        string `json:"version"`
+	DisconnectTime int64  `json:"disconnectTime,omitempty"` // 断开连接时间
+	LastOnlineTime int64  `json:"lastOnlineTime,omitempty"` // 最后在线时间
 }
 
 // StatusManager 定义状态管理接口

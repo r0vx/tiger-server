@@ -91,6 +91,8 @@ func (c *Connection) updateConnection(newConn netpoll.Connection) {
 
 // notifyDisconnected 通知连接彻底断开
 func (c *Connection) notifyDisconnected() {
+	log.Printf("📴 Client disconnected: %s", c.clientID)
+
 	c.statusMu.Lock()
 	if c.status != nil {
 		c.status.Online = false
@@ -100,6 +102,7 @@ func (c *Connection) notifyDisconnected() {
 
 	// 通知 NAT 管理器
 	if c.natManager != nil {
+		log.Printf("🔔 Notifying NAT manager about disconnect: %s", c.clientID)
 		c.natManager.HandleClientDisconnect(c.clientID)
 	}
 }
@@ -230,40 +233,23 @@ func (c *Connection) processMessage(msgType byte, serialNumber uint64, uri strin
 				IP:            strings.Split(c.remoteIP, ":")[0],
 				LastHeartbeat: time.Now().Unix(),
 				Version:       "unknown",
-				SystemInfo: struct {
-					OS       string  `json:"os"`
-					Arch     string  `json:"arch"`
-					Memory   int64   `json:"memory"`
-					CPUUsage float64 `json:"cpuUsage"`
-				}{
-					OS:       "unknown",
-					Arch:     "unknown",
-					Memory:   0,
-					CPUUsage: 0,
-				},
 			}
 		}
 
 		// 解析注册信息
-		var registerInfo struct {
-			Version string `json:"version"`
-			System  struct {
-				OS       string  `json:"os"`
-				Arch     string  `json:"arch"`
-				Memory   int64   `json:"memory"`
-				CPUUsage float64 `json:"cpuUsage"`
-			} `json:"systemInfo"`
-		}
-		if err := sonic.Unmarshal(data, &registerInfo); err != nil {
-			log.Printf("❌ Failed to parse register info: %v", err)
-			log.Printf("❌ Register info is empty, using defaults")
-			registerInfo.Version = "unknown"
-			registerInfo.System.OS = "unknown"
-			registerInfo.System.Arch = "unknown"
-		}
+		// var registerInfo struct {
+		// 	Version string `json:"version"`
+		// }
+
+		// if err := sonic.Unmarshal(data, &registerInfo); err != nil {
+		// 	log.Printf("❌ Failed to parse register info: %v", err)
+		// 	log.Printf("❌ Register info is empty, using defaults")
+		// 	registerInfo.Version = "unknown"
+
+		// }
 
 		// 初始化客户端状态
-		c.initStatus(&registerInfo)
+		c.initStatus()
 
 		// 注册到 NAT 管理器
 		c.natManager.RegisterClient(c.clientID, c.groupID, nil, c)
@@ -556,15 +542,7 @@ func (c *Connection) GetRemotePort() int {
 	return port
 }
 
-func (c *Connection) initStatus(info *struct {
-	Version string `json:"version"`
-	System  struct {
-		OS       string  `json:"os"`
-		Arch     string  `json:"arch"`
-		Memory   int64   `json:"memory"`
-		CPUUsage float64 `json:"cpuUsage"`
-	} `json:"systemInfo"`
-}) {
+func (c *Connection) initStatus() {
 	c.statusMu.Lock()
 	defer c.statusMu.Unlock()
 
@@ -578,8 +556,6 @@ func (c *Connection) initStatus(info *struct {
 		ConnectTime:   now,
 		IP:            strings.Split(c.remoteIP, ":")[0],
 		LastHeartbeat: now,
-		Version:       info.Version,
-		SystemInfo:    info.System,
 	}
 }
 
@@ -773,22 +749,37 @@ func (c *Connection) SendInvoke(action string, params interface{}, callback func
 		SerialNumber: serialNumber,
 		AddTime:      time.Now().Unix(),
 		ResponseChan: make(chan interface{}, 1),
-		Callback:     callback, // 保存回调函数
+		Callback:     callback,
 	}
 
 	// 注册任务
 	service.GetInstance().RegisterTask(record)
 
-	// 构造请求参数
-	paramContent := fmt.Sprintf(`{"action":"%s","group":"%s"}`, action, c.groupID)
+	// 将传入的 params 转换为 map
+	paramsMap := params.(map[string]string)
+
+	// 构造完整的请求参数
+	requestParams := map[string]interface{}{
+		"action": action,
+		"group":  c.groupID,
+	}
+	// 添加其他参数
+	for k, v := range paramsMap {
+		requestParams[k] = v
+	}
+
+	// 序列化请求参数
+	paramContent, err := sonic.Marshal(requestParams)
+	if err != nil {
+		return nil, fmt.Errorf("marshal params: %w", err)
+	}
 
 	// 发送消息
-	var err error
 	msg := &protocol.SekiroMessage{
 		Type:         protocol.TYPE_INVOKE,
 		SerialNumber: serialNumber,
 		Extra:        "",
-		Data:         []byte(paramContent),
+		Data:         paramContent,
 	}
 	err = c.SendMessage(msg)
 	if err != nil {

@@ -2,6 +2,7 @@ package pool
 
 import (
 	"fmt"
+	"log"
 	"sync"
 	"tiger-server/internal/model"
 	"time"
@@ -22,6 +23,8 @@ type ConnectionPool struct {
 	stats PoolStats
 
 	mu sync.RWMutex
+
+	closed bool // 添加关闭状态标记
 }
 
 // PoolConfig 连接池配置
@@ -45,9 +48,11 @@ type PoolStats struct {
 
 // NewConnectionPool 创建连接池
 func NewConnectionPool(config PoolConfig) *ConnectionPool {
-	return &ConnectionPool{
+	pool := &ConnectionPool{
 		config: config,
 	}
+	go pool.healthCheck()
+	return pool
 }
 
 // Get 获取连接
@@ -91,8 +96,16 @@ func (p *ConnectionPool) Put(conn model.Connection) {
 
 // Close 关闭连接池
 func (p *ConnectionPool) Close() {
+	// p.mu.Lock()
+	// defer p.mu.Unlock()
+
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.mu.Unlock()
 
 	// 关闭所有空闲连接
 	p.idleConns.Range(func(key, value interface{}) bool {
@@ -209,4 +222,64 @@ func (p *ConnectionPool) decrementActive() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stats.ActiveCount--
+}
+
+// Remove 从连接池中移除连接
+func (p *ConnectionPool) Remove(clientID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// 从活跃连接中移除
+	if conn, ok := p.activeConns.LoadAndDelete(clientID); ok {
+		if c, ok := conn.(model.Connection); ok {
+			c.Close()
+		}
+		p.stats.ActiveCount--
+		log.Printf("✅ Removed active connection: %s", clientID)
+	}
+
+	// 从空闲连接中移除
+	if conns, ok := p.idleConns.LoadAndDelete(clientID); ok {
+		idleConns := conns.([]model.Connection)
+		for _, conn := range idleConns {
+			conn.Close()
+		}
+		p.stats.IdleCount -= int64(len(idleConns))
+		log.Printf("✅ Removed %d idle connections: %s", len(idleConns), clientID)
+	}
+}
+
+// 添加连接健康检查
+func (p *ConnectionPool) healthCheck() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		p.activeConns.Range(func(key, value interface{}) bool {
+			conn := value.(model.Connection)
+			if !p.isConnHealthy(conn) {
+				p.Remove(conn.GetClientID())
+			}
+			return true
+		})
+	}
+}
+
+func (p *ConnectionPool) isConnHealthy(conn model.Connection) bool {
+	if conn == nil {
+		return false
+	}
+
+	status := conn.GetStatus()
+	if status == nil || !status.Online {
+		return false
+	}
+
+	// 检查最后心跳时间
+	// 修改为
+	if time.Now().Unix()-status.LastHeartbeat > int64(p.config.IdleTimeout.Seconds()) {
+		return false
+	}
+
+	return true
 }

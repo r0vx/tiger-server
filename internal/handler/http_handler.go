@@ -2,7 +2,10 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"net/url"
+	"sync/atomic"
 	"tiger-server/internal/model"
 	"tiger-server/internal/service"
 
@@ -12,6 +15,8 @@ import (
 
 type HTTPHandler struct {
 	natManager *service.NatManager
+	monitor    *service.Monitor
+	roundRobin uint64 // 添加轮询计数器
 }
 
 // 在线设备信息
@@ -21,9 +26,10 @@ type ClientInfo struct {
 	Tags     []string `json:"tags"`
 }
 
-func NewHTTPHandler(natManager *service.NatManager) *HTTPHandler {
+func NewHTTPHandler(natManager *service.NatManager, monitor *service.Monitor) *HTTPHandler {
 	return &HTTPHandler{
 		natManager: natManager,
+		monitor:    monitor,
 	}
 }
 
@@ -58,60 +64,86 @@ func (h *HTTPHandler) HandleGetClients(ctx context.Context, c *app.RequestContex
 	}
 
 	// 返回响应
-	c.JSON(consts.StatusOK, map[string]interface{}{
-		"status": "success",
-		"data": map[string]interface{}{
-			"total":   len(clients),
-			"clients": clients,
-		},
-	})
+	c.JSON(consts.StatusOK, model.NewSuccessResponse(map[string]interface{}{
+		"total":   len(clients),
+		"clients": clients,
+	}))
 }
 
+// HandleInvoke 处理调用请求
 func (h *HTTPHandler) HandleInvoke(ctx context.Context, c *app.RequestContext) {
-	// 获取查询参数
-	query := c.QueryArgs()
-	group := string(query.Peek("group"))
-	action := string(query.Peek("action"))
+	group := string(c.QueryArgs().Peek("group"))
+	action := string(c.QueryArgs().Peek("action"))
+	clientID := string(c.QueryArgs().Peek("clientId"))
 
-	if group == "" || action == "" {
-		c.String(consts.StatusBadRequest, "Missing group or action")
-		return
-	}
-
-	// 收集所有 params 参数
+	// 构造参数
 	params := make(map[string]string)
-	// 使用 Hertz 的方式获取所有查询参数
 	c.QueryArgs().VisitAll(func(key, value []byte) {
 		k := string(key)
-		if len(k) > 6 && k[:6] == "params" {
-			params[k] = string(value)
+		decodedValue, err := url.QueryUnescape(string(value))
+		if err != nil {
+			log.Printf("❌ Failed to decode parameter %s: %v", k, err)
+			decodedValue = string(value)
 		}
+		params[k] = decodedValue
+		log.Printf("📝 Parameter: %s = %s", k, decodedValue)
 	})
 
-	// 查找目标客户端
+	log.Printf("📦 Full parameters to send: %+v", params)
+
+	var client model.Connection
+	if clientID != "" {
+		// 如果指定了 clientId，优先使用指定的客户端
+		client = h.natManager.GetClientByID(clientID)
+		if client == nil {
+			c.JSON(consts.StatusNotFound, model.NewErrorResponse("指定的客户端未找到"))
+			return
+		}
+		log.Printf("🎯 Using specified client: %s", clientID)
+	} else {
+		// 使用轮询方式选择客户端
+		client = h.getNextClient(group)
+		if client == nil {
+			c.JSON(consts.StatusNotFound, model.NewErrorResponse("分组中没有可用设备"))
+			return
+		}
+		log.Printf("🔄 Round-robin selected client from group %s: %s", group, client.GetClientID())
+	}
+
+	// 检查客户端状态
+	status := client.GetStatus()
+	if status == nil || !status.Online {
+		c.JSON(consts.StatusServiceUnavailable, model.NewErrorResponse("客户端不在线"))
+		return
+	}
+
+	// 发送调用请求
+	response, err := client.SendInvoke(action, params, nil)
+	if err != nil {
+		c.JSON(consts.StatusInternalServerError, model.NewErrorResponse(fmt.Sprintf("调用失败: %v", err)))
+		return
+	}
+
+	c.JSON(consts.StatusOK, model.NewSuccessResponse(response))
+}
+
+// getNextClient 使用轮询方式获取下一个客户端
+func (h *HTTPHandler) getNextClient(group string) model.Connection {
 	clients := h.natManager.GetClientsByGroup(group)
 	if len(clients) == 0 {
-		c.String(consts.StatusNotFound, "No clients found in group")
-		return
+		log.Printf("❌ No clients found in group: %s", group)
+		return nil
 	}
 
-	// 选择第一个客户端处理请求
-	client := clients[0]
-
-	// 发送 INVOKE 消息
-	err := client.SendMessage(2, 0, map[string]interface{}{
-		"method": action,
-		"params": params,
-	})
-
-	if err != nil {
-		log.Printf("❌ Failed to send invoke message: %v", err)
-		c.String(consts.StatusInternalServerError, "Failed to send message")
-		return
+	log.Printf("📊 Found %d clients in group %s", len(clients), group)
+	for _, client := range clients {
+		log.Printf("👤 Client: %s, Status: %+v", client.GetClientID(), client.GetStatus())
 	}
 
-	// 返回成功响应
-	c.JSON(consts.StatusOK, map[string]string{
-		"status": "success",
-	})
+	// 使用原子操作增加计数器
+	index := atomic.AddUint64(&h.roundRobin, 1) % uint64(len(clients))
+	selected := clients[index]
+
+	log.Printf("✅ Selected client %s (index: %d)", selected.GetClientID(), index)
+	return selected
 }
