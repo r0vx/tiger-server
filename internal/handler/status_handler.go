@@ -2,35 +2,34 @@ package handler
 
 import (
 	"context"
-	"strings"
+	"log"
 	"tiger-server/internal/model"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 )
 
+// HandleGetStatus 获取系统状态
+func (h *HTTPHandler) HandleGetStatus(ctx context.Context, c *app.RequestContext) {
+	status := h.monitor.GetSystemStatus()
+	c.JSON(consts.StatusOK, model.NewSuccessResponse(status))
+}
+
 // HandleGetClientStatus 获取客户端状态
 func (h *HTTPHandler) HandleGetClientStatus(ctx context.Context, c *app.RequestContext) {
 	clientID := c.Param("clientId")
-	// 解析 clientId@groupId 格式
-	parts := strings.Split(clientID, "@")
-	if len(parts) == 2 {
-		clientID = parts[0] // 只使用 clientId 部分
-	}
+	log.Printf("📊 Getting status for client: %s", clientID)
 
 	client := h.natManager.GetClientByID(clientID)
 	if client == nil {
-		c.JSON(consts.StatusNotFound, map[string]interface{}{
-			"status": "error",
-			"error":  "Client not found",
-		})
+		log.Printf("❌ Client not found in NAT manager: %s", clientID)
+		c.JSON(consts.StatusNotFound, model.NewErrorResponse("未找到客户端"))
 		return
 	}
 
-	c.JSON(consts.StatusOK, map[string]interface{}{
-		"status": "success",
-		"data":   client.GetStatus(),
-	})
+	status := client.GetStatus()
+	log.Printf("📊 Client status: %+v", status)
+	c.JSON(consts.StatusOK, model.NewSuccessResponse(status))
 }
 
 // HandleGetGroupStatus 获取分组状态

@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"log"
 	"sync"
 	"tiger-server/internal/model"
 	"tiger-server/internal/service/pool"
@@ -32,26 +33,35 @@ func NewNatManager(monitor *Monitor) *NatManager {
 }
 
 func (m *NatManager) RegisterClient(clientID string, groupID string, tags []string, conn model.Connection) {
+	log.Printf("📝 Registering client: %s, group: %s", clientID, groupID)
+
 	// 将连接放入连接池
 	m.pool.Put(conn)
+	log.Printf("✅ Added to connection pool: %s", clientID)
+
 	// 保存到 clients 映射
 	m.clients.Store(clientID, conn)
+	log.Printf("✅ Added to clients map: %s", clientID)
 
 	// 添加到分组
 	if groupID != "" {
+		log.Printf("📝 Adding client %s to group %s", clientID, groupID)
 		if groupInterface, ok := m.groups.Load(groupID); ok {
 			if group, ok := groupInterface.(map[string]model.Connection); ok {
 				group[clientID] = conn
+				log.Printf("✅ Added to existing group map")
 			} else {
 				// 如果类型不匹配，创建新的 map
 				clients := make(map[string]model.Connection)
 				clients[clientID] = conn
 				m.groups.Store(groupID, clients)
+				log.Printf("✅ Created new group map and added client")
 			}
 		} else {
 			clients := make(map[string]model.Connection)
 			clients[clientID] = conn
 			m.groups.Store(groupID, clients)
+			log.Printf("✅ Created new group and added client")
 		}
 	}
 
@@ -97,20 +107,45 @@ func (m *NatManager) RemoveClient(clientID string) {
 
 // 根据不同条件查找客户端
 func (m *NatManager) GetClientByID(clientID string) model.Connection {
+	log.Printf("🔍 Looking for client: %s", clientID)
+
+	// 先从 clients map 中查找
+	if client, ok := m.clients.Load(clientID); ok {
+		log.Printf("✅ Found client in clients map: %s", clientID)
+		return client.(model.Connection)
+	}
+
+	// 从连接池中获取
 	conn, err := m.pool.Get(clientID)
 	if err != nil {
+		log.Printf("❌ Client not found in pool: %s, error: %v", clientID, err)
 		return nil
 	}
+	log.Printf("✅ Found client in pool: %s", clientID)
 	return conn
 }
 
-func (m *NatManager) GetClientsByGroup(groupID string) []model.Connection {
+func (m *NatManager) GetClientsByGroup(group string) []model.Connection {
 	var result []model.Connection
-	if group, ok := m.groups.Load(groupID); ok {
-		for _, conn := range group.(map[string]model.Connection) {
-			result = append(result, conn)
+
+	if groupInterface, ok := m.groups.Load(group); ok {
+		log.Printf("📋 Found group: %s", group)
+		if clients, ok := groupInterface.(map[string]model.Connection); ok {
+			for clientID, conn := range clients {
+				status := conn.GetStatus()
+				if status != nil && status.Online {
+					log.Printf("✅ Adding online client: %s", clientID)
+					result = append(result, conn)
+				} else {
+					log.Printf("❌ Skipping offline client: %s", clientID)
+				}
+			}
 		}
+	} else {
+		log.Printf("❌ Group not found: %s", group)
 	}
+
+	log.Printf("📊 Total online clients in group %s: %d", group, len(result))
 	return result
 }
 
@@ -201,8 +236,11 @@ func (m *NatManager) GetClientByGroup(group string) model.Connection {
 
 // HandleClientDisconnect 处理客户端断开连接
 func (m *NatManager) HandleClientDisconnect(clientID string) {
-	// 从连接池中移除
+	log.Printf("🔌 Handling client disconnect: %s", clientID)
+
+	// 从 clients map 中移除
 	if client, ok := m.clients.LoadAndDelete(clientID); ok {
+		log.Printf("✅ Removed from clients map: %s", clientID)
 		if conn, ok := client.(model.Connection); ok {
 			conn.Close()
 		}
@@ -211,8 +249,15 @@ func (m *NatManager) HandleClientDisconnect(clientID string) {
 	// 从分组中移除
 	m.groups.Range(func(key, value interface{}) bool {
 		if group, ok := value.(map[string]model.Connection); ok {
-			delete(group, clientID)
+			if _, exists := group[clientID]; exists {
+				delete(group, clientID)
+				log.Printf("✅ Removed from group %s: %s", key, clientID)
+			}
 		}
 		return true
 	})
+
+	// 从连接池中移除
+	m.pool.Remove(clientID)
+	log.Printf("✅ Removed from connection pool: %s", clientID)
 }

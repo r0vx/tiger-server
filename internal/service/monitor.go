@@ -11,9 +11,13 @@ import (
 var startTime = time.Now() // 程序启动时间
 
 type Monitor struct {
-	apiMetrics      sync.Map // map[string]*model.APIMetrics
-	resourceMetrics sync.Map // map[string]*model.ResourceMetrics
-	mu              sync.RWMutex
+	apiMetrics         sync.Map // map[string]*model.APIMetrics
+	resourceMetrics    sync.Map // map[string]*model.ResourceMetrics
+	mu                 sync.RWMutex
+	metrics            map[string]*model.ResourceMetrics
+	cpuUsageHistory    []float64 // CPU使用率历史
+	memoryUsageHistory []int64   // 内存使用历史
+	qpsHistory         []float64 // QPS历史
 }
 
 func NewMonitor() *Monitor {
@@ -25,27 +29,56 @@ func (m *Monitor) RecordAPICall(apiName string, duration time.Duration, err erro
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	metrics, _ := m.apiMetrics.LoadOrStore(apiName, &model.APIMetrics{
-		APIName: apiName,
+	value, _ := m.apiMetrics.LoadOrStore(apiName, &model.APIMetrics{
+		APIName:     apiName,
+		CallCount:   0,
+		ErrorCount:  0,
+		LastInvoked: time.Now(),
 	})
 
-	api := metrics.(*model.APIMetrics)
-	api.CallCount++
-	api.LastInvoked = time.Now()
-	api.Latency = (api.Latency + duration) / 2 // 计算平均延迟
+	metrics := value.(*model.APIMetrics)
+	metrics.CallCount++
+	metrics.LastInvoked = time.Now()
 
 	if err != nil {
-		api.ErrorCount++
+		metrics.ErrorCount++
 	}
 
-	log.Printf("📊 API Call recorded: %s, duration: %v, error: %v", apiName, duration, err)
+	// 更新延迟统计
+	durationSeconds := duration.Seconds()
+	if metrics.CallCount == 1 {
+		metrics.Latency = durationSeconds
+	} else {
+		metrics.Latency = (metrics.Latency*float64(metrics.CallCount-1) + durationSeconds) / float64(metrics.CallCount)
+	}
+
+	log.Printf("📊 API Call: %s, Count: %d, Latency: %.2fs, Errors: %d",
+		apiName, metrics.CallCount, metrics.Latency, metrics.ErrorCount)
 }
 
-// RecordResourceUsage 记录资源使用
+// RecordResourceUsage 记录资源使用情况
 func (m *Monitor) RecordResourceUsage(metrics *model.ResourceMetrics) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	log.Printf("📊 Recording resource usage for client %s: %+v", metrics.ClientID, metrics)
+
+	clientID := metrics.ClientID
+
+	// 记录历史数据
+	if len(m.cpuUsageHistory) >= 60 {
+		m.cpuUsageHistory = m.cpuUsageHistory[1:]
+	}
+	m.cpuUsageHistory = append(m.cpuUsageHistory, metrics.CPUUsage)
+
+	// 计算平均值
+	avgCPU := calculateAverage(m.cpuUsageHistory)
+	avgQPS := calculateAverage(m.qpsHistory)
+
+	log.Printf("📊 Resource Usage - Client: %s", clientID)
+	log.Printf("   CPU: %.2f%% (avg: %.2f%%)", metrics.CPUUsage, avgCPU)
+	log.Printf("   Memory: %.2f MB", float64(metrics.MemoryUsage)/1024/1024)
+	log.Printf("   Connections: %d", metrics.ConnectionNum)
+	log.Printf("   QPS: %.2f (avg: %.2f)", metrics.QPS, avgQPS)
+
 	m.resourceMetrics.Store(metrics.ClientID, metrics)
 }
 
@@ -63,17 +96,15 @@ func (m *Monitor) GetAPIMetrics(apiName string) (*model.APIMetrics, error) {
 	return nil, nil
 }
 
-// GetResourceMetrics 获取资源指标
-func (m *Monitor) GetResourceMetrics(clientID string) (*model.ResourceMetrics, error) {
+// GetResourceMetrics 获取资源使用情况
+func (m *Monitor) GetResourceMetrics(clientID string) *model.ResourceMetrics {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	log.Printf("📊 Getting resource metrics for client: %s", clientID)
+
 	if metrics, ok := m.resourceMetrics.Load(clientID); ok {
-		log.Printf("📊 Found resource metrics: %+v", metrics)
-		return metrics.(*model.ResourceMetrics), nil
+		return metrics.(*model.ResourceMetrics)
 	}
-	log.Printf("📊 No resource metrics found for client: %s", clientID)
-	return nil, nil
+	return nil
 }
 
 // ForEachAPIMetrics 遍历所有 API 指标
@@ -149,18 +180,19 @@ func (m *Monitor) GetQPS() float64 {
 
 // GetAverageLatency 获取平均延迟
 func (m *Monitor) GetAverageLatency() time.Duration {
-	var total time.Duration
+	var totalSeconds float64
 	var count int64
 	m.apiMetrics.Range(func(_, value interface{}) bool {
 		metrics := value.(*model.APIMetrics)
-		total += metrics.Latency
+		totalSeconds += metrics.Latency
 		count++
 		return true
 	})
 	if count == 0 {
 		return 0
 	}
-	return total / time.Duration(count)
+	avgSeconds := totalSeconds / float64(count)
+	return time.Duration(avgSeconds * float64(time.Second))
 }
 
 // GetMemoryUsage 获取内存使用量
@@ -168,4 +200,41 @@ func GetMemoryUsage() int64 {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	return int64(m.Alloc)
+}
+
+// calculateAverage 计算平均值
+func calculateAverage(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, value := range values {
+		sum += value
+	}
+	return sum / float64(len(values))
+}
+
+// findMax 查找最大值
+func findMax(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	max := values[0]
+	for _, value := range values {
+		if value > max {
+			max = value
+		}
+	}
+	return max
+}
+
+// GetTotalAPICalls 获取总调用次数
+func (m *Monitor) GetTotalAPICalls() int64 {
+	var total int64
+	m.apiMetrics.Range(func(_, value interface{}) bool {
+		metrics := value.(*model.APIMetrics)
+		total += metrics.CallCount
+		return true
+	})
+	return total
 }

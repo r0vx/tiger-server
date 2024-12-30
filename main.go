@@ -11,7 +11,16 @@ import (
 	"github.com/cloudwego/netpoll"
 )
 
+var (
+	Version   string
+	BuildTime string
+	CommitID  string
+)
+
 func main() {
+	log.Printf("🚀 Starting Tiger Server %s", Version)
+	log.Printf("Build Time: %s", BuildTime)
+	log.Printf("Commit ID: %s", CommitID)
 	// 创建监控器
 	monitor := service.NewMonitor()
 

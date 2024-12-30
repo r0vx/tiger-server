@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tiger-server/internal/model"
@@ -42,9 +43,13 @@ type Connection struct {
 
 	// 重连相关
 	reconnectConfig *ReconnectConfig
-	retryCount      int       // 当前重试次数
-	lastConnected   time.Time // 上次连接时间
-	reconnecting    bool      // 是否正在重连
+	retryCount      int           // 当前重试次数
+	lastConnected   time.Time     // 上次连接时间
+	reconnecting    bool          // 是否正在重连
+	serialNumber    atomic.Uint64 // 添加序列号计数器
+
+	buffer   []byte     // 消息缓冲区
+	bufferMu sync.Mutex // 缓冲区锁
 }
 
 // ReconnectConfig 重连配置
@@ -70,6 +75,17 @@ func (c *Connection) connect() (netpoll.Connection, error) {
 func (c *Connection) updateConnection(newConn netpoll.Connection) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	// 设置 TCP 参数
+	if tc, ok := newConn.(interface{ SetNoDelay(bool) error }); ok {
+		tc.SetNoDelay(true) // 禁用 Nagle 算法
+	}
+	if tc, ok := newConn.(interface{ SetReadBuffer(int) error }); ok {
+		tc.SetReadBuffer(64 * 1024) // 设置读缓冲区
+	}
+	if tc, ok := newConn.(interface{ SetWriteBuffer(int) error }); ok {
+		tc.SetWriteBuffer(64 * 1024) // 设置写缓冲区
+	}
 
 	// 关闭旧连接
 	if c.conn != nil {
@@ -109,91 +125,51 @@ func (c *Connection) notifyDisconnected() {
 
 // OnRequest 处理读事件
 func (c *Connection) OnRequest(ctx context.Context, conn netpoll.Connection) error {
-	// 记录连接
-	c.metrics.RecordConnection(true)
-
-	available := conn.Reader().Len()
-	log.Printf("🔍 OnRequest triggered for %s, available bytes: %d, handshaked: %v",
-		c.remoteIP, available, c.handshaked)
-
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("❌ Panic in OnRequest: %v", r)
-			conn.Close()
-		}
-	}()
+	const (
+		MaxMessageSize = 10 * 1024 * 1024 // 10MB
+		HeaderSize     = 13               // 4+1+8 bytes
+	)
 
 	reader := conn.Reader()
 	defer reader.Release()
 
-	// 读取总长度
+	// 读取消息头
 	lenData, err := c.readWithRetry(reader, 4)
 	if err != nil {
-		return err
+		return fmt.Errorf("read length failed: %w", err)
 	}
 	bodyLength := binary.BigEndian.Uint32(lenData)
-	if bodyLength > 1024*1024 {
-		log.Printf("❌ Message too large: %d", bodyLength)
+
+	// 验证消息长度
+	if bodyLength > MaxMessageSize {
+		log.Printf("❌ Message too large: %d > %d", bodyLength, MaxMessageSize)
 		return fmt.Errorf("message too large")
 	}
-	log.Printf("📦 Message length: %d", bodyLength)
 
-	// 检查是否有完整的消息
-	if reader.Len() < int(bodyLength) {
+	// 等待完整消息
+	for reader.Len() < int(bodyLength) {
 		log.Printf("⏳ Waiting for complete message: %d/%d", reader.Len(), bodyLength)
-		return nil // 等待更多数据
-	}
-
-	// 读取消息类型
-	typeData, err := c.readWithRetry(reader, 1)
-	if err != nil {
-		return err
-	}
-	msgType := typeData[0]
-
-	// 读取序列号 (8字节)
-	serialData, err := reader.Next(8)
-	if err != nil {
-		return err
-	}
-	serialNumber := binary.BigEndian.Uint64(serialData)
-
-	// 读取URI长度 (1字节)
-	uriLenData, err := reader.Next(1)
-	if err != nil {
-		return err
-	}
-	uriLen := int(uriLenData[0])
-
-	// 读取URI
-	uriData, err := reader.Next(uriLen)
-	if err != nil {
-		return err
-	}
-	uri := string(uriData)
-
-	// 读取剩余数据
-	dataLen := int(bodyLength) - 10 - uriLen
-	data, err := reader.Next(dataLen)
-	if err != nil {
-		return err
-	}
-
-	log.Printf("📨 Message: type=%d, serial=%d, uri=%s, dataLen=%d",
-		msgType, serialNumber, uri, len(data))
-
-	// 如果是响应消息，发送到响应通道
-	if msgType == 3 { // RESPONSE
-		log.Printf("📥 Received response message from %s", c.remoteIP)
-		var response interface{}
-		if err := sonic.Unmarshal(data, &response); err != nil {
-			log.Printf("❌ Failed to unmarshal response: %v", err)
-			return err
+		time.Sleep(time.Millisecond * 100) // 等待更多数据
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		log.Printf("📤 Sending response to channel: %+v", response)
-		c.responseChan <- response
-		return nil
 	}
+
+	// 读取完整消息
+	message, err := reader.Next(int(bodyLength))
+	if err != nil {
+		return fmt.Errorf("read message failed: %w", err)
+	}
+
+	// 解析消息
+	msgType := message[0]
+	serialNumber := binary.BigEndian.Uint64(message[1:9])
+	uriLen := int(message[9])
+	uri := string(message[10 : 10+uriLen])
+	data := message[10+uriLen:]
+
+	log.Printf("📨 Complete message received: type=%d, serial=%d, uri=%s, dataLen=%d",
+		msgType, serialNumber, uri, len(data))
 
 	return c.processMessage(msgType, serialNumber, uri, data)
 }
@@ -672,6 +648,9 @@ func (c *Connection) init() {
 	c.responseChan = make(chan interface{}, 10)
 	c.done = make(chan struct{})
 
+	// 初始化序列号
+	c.serialNumber.Store(0)
+
 	// 初始化重连配置
 	c.reconnectConfig = &ReconnectConfig{
 		MaxRetries:    5,
@@ -706,10 +685,12 @@ func (c *Connection) heartbeat() {
 func (c *Connection) sendHeartbeat() error {
 	msg := &protocol.SekiroMessage{
 		Type:         protocol.TYPE_HEARTBEAT,
-		SerialNumber: 0,
+		SerialNumber: c.serialNumber.Add(1),
 		Extra:        "",
 		Data:         []byte(fmt.Sprintf(`{"time":%d}`, time.Now().Unix())),
 	}
+
+	log.Printf("💓 Sending heartbeat with serial: %d", msg.SerialNumber)
 	return c.SendMessage(msg)
 }
 
@@ -740,7 +721,7 @@ func (c *Connection) Close() error {
 
 func (c *Connection) SendInvoke(action string, params interface{}, callback func(interface{})) (interface{}, error) {
 	// 生成序列号
-	serialNumber := uint64(1)
+	serialNumber := c.serialNumber.Add(1) // 原子递增
 
 	// 创建任务记录
 	record := &model.InvokeRecord{
@@ -777,10 +758,12 @@ func (c *Connection) SendInvoke(action string, params interface{}, callback func
 	// 发送消息
 	msg := &protocol.SekiroMessage{
 		Type:         protocol.TYPE_INVOKE,
-		SerialNumber: serialNumber,
+		SerialNumber: serialNumber, // 使用新生成的序列号
 		Extra:        "",
 		Data:         paramContent,
 	}
+
+	log.Printf("📤 Sending message with serial: %d", serialNumber)
 	err = c.SendMessage(msg)
 	if err != nil {
 		return nil, fmt.Errorf("send message: %w", err)
