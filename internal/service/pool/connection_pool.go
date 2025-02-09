@@ -10,21 +10,12 @@ import (
 
 // ConnectionPool 连接池管理器
 type ConnectionPool struct {
-	// 活跃连接池
-	activeConns sync.Map // map[string]model.Connection
-
-	// 空闲连接池
-	idleConns sync.Map // map[string][]model.Connection
-
-	// 连接池配置
-	config PoolConfig
-
-	// 连接统计
-	stats PoolStats
-
-	mu sync.RWMutex
-
-	closed bool // 添加关闭状态标记
+	activeConns sync.Map   // 活跃连接池
+	idleConns   sync.Map   // 空闲连接池
+	config      PoolConfig // 连接池配置
+	stats       PoolStats  // 连接统计
+	closed      bool       // 添加关闭状态标记
+	mu          sync.RWMutex
 }
 
 // PoolConfig 连接池配置
@@ -74,10 +65,20 @@ func (p *ConnectionPool) Get(clientID string) (model.Connection, error) {
 
 // Put 归还连接
 func (p *ConnectionPool) Put(conn model.Connection) {
+	if conn == nil {
+		log.Printf("❌ Attempt to put nil connection")
+		return
+	}
+
 	clientID := conn.GetClientID()
+	if clientID == "" {
+		log.Printf("❌ Connection has no client ID")
+		return
+	}
 
 	// 检查连接是否可以重用
 	if !p.isConnReusable(conn) {
+		log.Printf("♻️ Connection not reusable, closing: %s", clientID)
 		conn.Close()
 		p.decrementActive()
 		return
@@ -85,12 +86,13 @@ func (p *ConnectionPool) Put(conn model.Connection) {
 
 	// 如果空闲连接达到上限，直接关闭
 	if p.stats.IdleCount >= int64(p.config.MaxIdle) {
+		log.Printf("♻️ Idle pool full, closing connection: %s", clientID)
 		conn.Close()
 		p.decrementActive()
 		return
 	}
 
-	// 加入空闲池
+	log.Printf("✅ Connection added to idle pool: %s", clientID)
 	p.putIdleConn(clientID, conn)
 }
 
@@ -178,7 +180,7 @@ func (p *ConnectionPool) waitForConn(clientID string) (model.Connection, error) 
 }
 
 // createConn 创建新连接
-func (p *ConnectionPool) createConn(clientID string) (model.Connection, error) {
+func (p *ConnectionPool) createConn2(clientID string) (model.Connection, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -195,9 +197,73 @@ func (p *ConnectionPool) createConn(clientID string) (model.Connection, error) {
 	return nil, fmt.Errorf("not implemented")
 }
 
+// createConn 创建新连接
+func (p *ConnectionPool) createConn(clientID string) (model.Connection, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// 检查活跃连接数
+	if p.stats.ActiveCount >= int64(p.config.MaxActive) {
+		return nil, fmt.Errorf("connection pool is full")
+	}
+
+	// 先从活跃连接池中查找
+	if activeConn, ok := p.activeConns.Load(clientID); ok {
+		if conn, ok := activeConn.(model.Connection); ok {
+			return conn, nil
+		}
+	}
+
+	// 再从空闲连接池中查找
+	if value, ok := p.idleConns.Load(clientID); ok {
+		if conns, ok := value.([]model.Connection); ok && len(conns) > 0 {
+			conn := conns[len(conns)-1]
+			conns = conns[:len(conns)-1]
+			if len(conns) > 0 {
+				p.idleConns.Store(clientID, conns)
+			} else {
+				p.idleConns.Delete(clientID)
+			}
+			p.stats.IdleCount--
+			p.stats.ActiveCount++
+			p.activeConns.Store(clientID, conn)
+			return conn, nil
+		}
+	}
+
+	// 如果都找不到，返回错误
+	return nil, fmt.Errorf("connection not found for client: %s", clientID)
+}
+
 // isConnReusable 检查连接是否可以重用
 func (p *ConnectionPool) isConnReusable(conn model.Connection) bool {
-	// TODO: 实现连接可用性检查
+	if conn == nil {
+		return false
+	}
+
+	// 获取连接状态
+	status := conn.GetStatus()
+	if status == nil {
+		return false
+	}
+
+	// 检查连接是否在线
+	if !status.Online {
+		return false
+	}
+
+	// 检查最后心跳时间
+	if time.Now().Unix()-status.LastHeartbeat > int64(p.config.IdleTimeout.Seconds()) {
+		log.Printf("❌ Connection heartbeat timeout for client: %s", conn.GetClientID())
+		return false
+	}
+
+	// 检查连接是否可用
+	if err := conn.Ping(); err != nil {
+		log.Printf("❌ Connection ping failed for client: %s: %v", conn.GetClientID(), err)
+		return false
+	}
+
 	return true
 }
 
@@ -249,17 +315,61 @@ func (p *ConnectionPool) Remove(clientID string) {
 	}
 }
 
-// 添加连接健康检查
+// 优化健康检查
 func (p *ConnectionPool) healthCheck() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 
 	for range ticker.C {
+		p.mu.RLock()
+		if p.closed {
+			p.mu.RUnlock()
+			return
+		}
+		p.mu.RUnlock()
+
+		// 使用 map 记录已检查的连接，避免重复检查
+		checked := make(map[string]bool)
+
+		// 检查活跃连接
 		p.activeConns.Range(func(key, value interface{}) bool {
+			clientID := key.(string)
+			if checked[clientID] {
+				return true
+			}
+
 			conn := value.(model.Connection)
 			if !p.isConnHealthy(conn) {
-				p.Remove(conn.GetClientID())
+				p.Remove(clientID)
 			}
+			checked[clientID] = true
+			return true
+		})
+
+		// 检查空闲连接
+		p.idleConns.Range(func(key, value interface{}) bool {
+			clientID := key.(string)
+			if checked[clientID] {
+				return true
+			}
+
+			conns := value.([]model.Connection)
+			var validConns []model.Connection
+			for _, conn := range conns {
+				if p.isConnHealthy(conn) {
+					validConns = append(validConns, conn)
+				} else {
+					conn.Close()
+					p.stats.IdleCount--
+				}
+			}
+
+			if len(validConns) > 0 {
+				p.idleConns.Store(clientID, validConns)
+			} else {
+				p.idleConns.Delete(clientID)
+			}
+			checked[clientID] = true
 			return true
 		})
 	}

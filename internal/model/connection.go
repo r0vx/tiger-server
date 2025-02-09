@@ -15,4 +15,5 @@ type Connection interface {
 	SendMessage(*protocol.SekiroMessage) error
 	Close() error
 	SendInvoke(action string, params interface{}, callback func(interface{})) (interface{}, error)
+	Ping() error
 }

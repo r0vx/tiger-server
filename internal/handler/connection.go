@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tiger-server/internal/config"
 	"tiger-server/internal/model"
 	"tiger-server/internal/retry"
 	"tiger-server/internal/service"
@@ -41,6 +42,8 @@ type Connection struct {
 	responseChan chan interface{} // 用于等待响应
 	done         chan struct{}    // 用于通知连接关闭
 
+	httpCallback *service.HTTPCallback // 添加这个字段
+
 	// 重连相关
 	reconnectConfig *ReconnectConfig
 	retryCount      int           // 当前重试次数
@@ -48,8 +51,8 @@ type Connection struct {
 	reconnecting    bool          // 是否正在重连
 	serialNumber    atomic.Uint64 // 添加序列号计数器
 
-	buffer   []byte     // 消息缓冲区
-	bufferMu sync.Mutex // 缓冲区锁
+	//buffer   []byte     // 消息缓冲区
+	//bufferMu sync.Mutex // 缓冲区锁
 }
 
 // ReconnectConfig 重连配置
@@ -231,6 +234,7 @@ func (c *Connection) processMessage(msgType byte, serialNumber uint64, uri strin
 		c.natManager.RegisterClient(c.clientID, c.groupID, nil, c)
 
 		log.Printf("🤝 Sending register response to %s", c.remoteIP)
+
 		// 发送注册响应
 		err = c.sendWithRetry(msgType, serialNumber, map[string]interface{}{
 			"status":  200,
@@ -248,6 +252,9 @@ func (c *Connection) processMessage(msgType byte, serialNumber uint64, uri strin
 			ConnectionNum: 1,
 			QPS:           0,
 		})
+
+		// callback
+		c.updateStatus(c.status)
 	case 2: // INVOKE
 		log.Printf("🔄 Invoke message from %s, target: %s", c.remoteIP, uri)
 		err = c.handleInvoke(msgType, serialNumber, uri, data)
@@ -384,18 +391,18 @@ func (c *Connection) handleInvoke(msgType byte, serialNumber uint64, uri string,
 	return c.sendResponse(msgType, serialNumber, response)
 }
 
-func getTypeString(msgType byte) string {
-	switch msgType {
-	case 1:
-		return "REGISTER"
-	case 2:
-		return "INVOKE"
-	case 7:
-		return "HEARTBEAT"
-	default:
-		return "UNKNOWN"
-	}
-}
+// func getTypeString(msgType byte) string {
+// 	switch msgType {
+// 	case 1:
+// 		return "REGISTER"
+// 	case 2:
+// 		return "INVOKE"
+// 	case 7:
+// 		return "HEARTBEAT"
+// 	default:
+// 		return "UNKNOWN"
+// 	}
+// }
 
 func (c *Connection) sendResponse(msgType byte, serialNumber uint64, data interface{}) error {
 	jsonData, err := sonic.Marshal(data)
@@ -426,6 +433,13 @@ func (c *Connection) GetTags() []string {
 }
 
 func (c *Connection) SendMessage(msg *protocol.SekiroMessage) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.conn == nil {
+		return fmt.Errorf("connection is nil")
+	}
+
 	// 检查连接状态
 	if !c.handshaked {
 		log.Printf("❌ Connection not handshaked")
@@ -647,6 +661,7 @@ func (c *Connection) init() {
 	defer c.mu.Unlock()
 	c.responseChan = make(chan interface{}, 10)
 	c.done = make(chan struct{})
+	c.httpCallback = service.NewHTTPCallback() // 初始化 HTTPCallback
 
 	// 初始化序列号
 	c.serialNumber.Store(0)
@@ -694,44 +709,58 @@ func (c *Connection) sendHeartbeat() error {
 	return c.SendMessage(msg)
 }
 
-// 在连接关闭时
+// Close 优化关闭方法
 func (c *Connection) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// 记录离线状态
-	c.statusMu.Lock()
-	if c.status != nil {
-		now := time.Now().Unix()
-		c.status.Online = false
-		c.status.DisconnectTime = now
-		c.status.LastOnlineTime = c.status.LastHeartbeat
-		log.Printf("📴 Client offline: %s, last online: %d", c.clientID, c.status.LastOnlineTime)
-	}
-	c.statusMu.Unlock()
-
-	// 避免重复关闭
-	if c.done == nil {
+	if c.conn == nil {
 		return nil
 	}
+
+	// 发送下线状态
+	status := &model.ClientStatus{
+		ClientID:       c.clientID,
+		GroupID:        c.groupID,
+		Online:         false,
+		DisconnectTime: time.Now().Unix(),
+	}
+	c.updateStatus(status)
+
+	// 关闭通道
 	close(c.done)
-	c.done = nil
-	return nil
+	if c.responseChan != nil {
+		close(c.responseChan)
+	}
+
+	// 从 NAT 管理器移除
+	if c.natManager != nil {
+		c.natManager.RemoveClient(c.clientID)
+	}
+
+	// 关闭连接
+	err := c.conn.Close()
+	c.conn = nil
+
+	return err
 }
 
 func (c *Connection) SendInvoke(action string, params interface{}, callback func(interface{})) (interface{}, error) {
 	// 生成序列号
 	serialNumber := c.serialNumber.Add(1) // 原子递增
 
+	// 使用新的 InvokeRecord 创建方法
+	record := service.NewInvokeRecord(c.clientID, c.groupID, serialNumber, callback)
+	defer record.Release() // 确保资源被释放
 	// 创建任务记录
-	record := &model.InvokeRecord{
-		ClientID:     c.clientID,
-		Group:        c.groupID,
-		SerialNumber: serialNumber,
-		AddTime:      time.Now().Unix(),
-		ResponseChan: make(chan interface{}, 1),
-		Callback:     callback,
-	}
+	// record := &model.InvokeRecord{
+	// 	ClientID:     c.clientID,
+	// 	Group:        c.groupID,
+	// 	SerialNumber: serialNumber,
+	// 	AddTime:      time.Now().Unix(),
+	// 	ResponseChan: make(chan interface{}, 1),
+	// 	Callback:     callback,
+	// }
 
 	// 注册任务
 	service.GetInstance().RegisterTask(record)
@@ -772,21 +801,26 @@ func (c *Connection) SendInvoke(action string, params interface{}, callback func
 	// 如果有回调函数，使用异步方式
 	if callback != nil {
 		go func() {
-			response, err := record.WaitResponse(30 * time.Second)
-			if err != nil {
+			select {
+			case response := <-record.ResponseChan:
+				callback(response)
+			case <-record.Context.Done():
 				callback(map[string]interface{}{
 					"status": -1,
-					"error":  err.Error(),
+					"error":  "timeout",
 				})
-				return
 			}
-			callback(response)
 		}()
 		return nil, nil
 	}
 
 	// 同步等待响应
-	return record.WaitResponse(30 * time.Second)
+	select {
+	case response := <-record.ResponseChan:
+		return response, nil
+	case <-record.Context.Done():
+		return nil, fmt.Errorf("request timeout")
+	}
 }
 
 // 处理响应消息
@@ -889,4 +923,84 @@ func (c *Connection) OnDisconnected() {
 	if wasConnected {
 		c.handleDisconnect()
 	}
+
+	status := &model.ClientStatus{
+		ClientID:       c.clientID,
+		GroupID:        c.groupID,
+		Online:         false,
+		DisconnectTime: time.Now().Unix(),
+	}
+	c.updateStatus(status)
+}
+
+func (c *Connection) OnConnect() {
+	status := &model.ClientStatus{
+		ClientID:      c.clientID,
+		GroupID:       c.groupID,
+		Online:        true,
+		ConnectTime:   time.Now().Unix(),
+		LastHeartbeat: time.Now().Unix(),
+	}
+	c.updateStatus(status)
+	// 记录初始资源指标
+	metrics := &model.ResourceMetrics{
+		ClientID:      c.clientID,
+		CPUUsage:      0,
+		MemoryUsage:   0,
+		ConnectionNum: 1,
+		QPS:           0,
+	}
+	c.monitor.RecordResourceUsage(metrics)
+}
+
+func (c *Connection) updateStatus(status *model.ClientStatus) {
+	// 更新本地状态
+	c.statusMu.Lock()
+	c.status = status
+	c.statusMu.Unlock()
+
+	// 如果回调功能启用，发送状态回调
+	if config.Global.Callback.Enable {
+
+		callbackData := map[string]interface{}{
+			"status":    status,
+			"timestamp": time.Now().Unix(),
+		}
+
+		if config.Global.Callback.StatusCallback == "" {
+			log.Printf("❌ Status callback URL is not set")
+			return
+		}
+
+		// 使用HTTP回调客户端发送状态变化通知
+		if err := c.httpCallback.Send(config.Global.Callback.StatusCallback, callbackData); err != nil {
+			log.Printf("❌ Failed to send status callback: %v", err)
+		} else {
+			log.Printf("✅ Sent %v callback for client: %s", status.Online, c.clientID)
+		}
+	}
+}
+
+// Ping 检查连接是否可用
+func (c *Connection) Ping() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.conn == nil {
+		return fmt.Errorf("connection is nil")
+	}
+
+	// 检查最后心跳时间
+	if c.status != nil {
+		if time.Now().Unix()-c.status.LastHeartbeat > 30 { // 30秒超时
+			return fmt.Errorf("heartbeat timeout")
+		}
+	}
+
+	// 检查连接状态
+	if !c.isConnected() {
+		return fmt.Errorf("connection is closed")
+	}
+
+	return nil
 }

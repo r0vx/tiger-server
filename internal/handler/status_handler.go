@@ -18,17 +18,19 @@ func (h *HTTPHandler) HandleGetStatus(ctx context.Context, c *app.RequestContext
 // HandleGetClientStatus 获取客户端状态
 func (h *HTTPHandler) HandleGetClientStatus(ctx context.Context, c *app.RequestContext) {
 	clientID := c.Param("clientId")
+
 	log.Printf("📊 Getting status for client: %s", clientID)
 
 	client := h.natManager.GetClientByID(clientID)
 	if client == nil {
 		log.Printf("❌ Client not found in NAT manager: %s", clientID)
-		c.JSON(consts.StatusNotFound, model.NewErrorResponse("未找到客户端"))
+		c.JSON(consts.StatusOK, model.NewErrorResponse("未找到客户端"))
 		return
 	}
 
 	status := client.GetStatus()
 	log.Printf("📊 Client status: %+v", status)
+
 	c.JSON(consts.StatusOK, model.NewSuccessResponse(status))
 }
 

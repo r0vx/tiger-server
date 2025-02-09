@@ -181,7 +181,7 @@ func (m *NatManager) CreateGroup(group *model.Group) error {
 	if _, ok := m.groups.Load(group.ID); ok {
 		return fmt.Errorf("group already exists: %s", group.ID)
 	}
-	now := time.Now()
+	now := time.Now().Unix()
 	group.CreateTime = now
 	group.UpdateTime = now
 	m.groups.Store(group.ID, group)
@@ -200,24 +200,58 @@ func (m *NatManager) UpdateGroup(group *model.Group) error {
 	if _, ok := m.groups.Load(group.ID); !ok {
 		return fmt.Errorf("group not found: %s", group.ID)
 	}
-	group.UpdateTime = time.Now()
+	group.UpdateTime = time.Now().Unix()
 	m.groups.Store(group.ID, group)
 	return nil
 }
 
 func (m *NatManager) GetGroup(groupID string) (*model.Group, error) {
 	if value, ok := m.groups.Load(groupID); ok {
-		return value.(*model.Group), nil
+		if groupMap, ok := value.(map[string]model.Connection); ok {
+			// 获取在线客户端列表
+			var clients []model.ClientInfo
+			for clientID, conn := range groupMap {
+				status := conn.GetStatus()
+				if status != nil {
+					clients = append(clients, model.ClientInfo{
+						ClientID:      clientID,
+						Online:        status.Online,
+						IP:            status.IP,
+						LastHeartbeat: status.LastHeartbeat,
+						ConnectTime:   status.ConnectTime,
+					})
+				}
+			}
+
+			group := &model.Group{
+				ID:          groupID,
+				ClientCount: len(groupMap),
+				CreateTime:  time.Now().Unix(),
+				Clients:     clients, // 添加客户端列表
+			}
+			return group, nil
+		}
+		return nil, fmt.Errorf("invalid group data type for group: %s", groupID)
 	}
 	return nil, fmt.Errorf("group not found: %s", groupID)
 }
 
+// GetAllGroups 获取所有分组
 func (m *NatManager) GetAllGroups() ([]*model.Group, error) {
 	var groups []*model.Group
+
 	m.groups.Range(func(key, value interface{}) bool {
-		groups = append(groups, value.(*model.Group))
+		if groupMap, ok := value.(map[string]model.Connection); ok {
+			group := &model.Group{
+				ID:          key.(string),
+				ClientCount: len(groupMap),
+				CreateTime:  time.Now().Unix(),
+			}
+			groups = append(groups, group)
+		}
 		return true
 	})
+
 	return groups, nil
 }
 
@@ -260,4 +294,18 @@ func (m *NatManager) HandleClientDisconnect(clientID string) {
 	// 从连接池中移除
 	m.pool.Remove(clientID)
 	log.Printf("✅ Removed from connection pool: %s", clientID)
+}
+
+// CloseAll 关闭所有连接
+func (m *NatManager) CloseAll() {
+	log.Println("📝 Closing all connections...")
+
+	m.clients.Range(func(key, value interface{}) bool {
+		if conn, ok := value.(model.Connection); ok {
+			clientID := conn.GetClientID()
+			log.Printf("🔌 Closing connection: %s", clientID)
+			conn.Close()
+		}
+		return true
+	})
 }

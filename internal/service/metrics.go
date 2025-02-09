@@ -94,7 +94,7 @@ func (m *MetricsCollector) collect() {
 				AverageLatency:    avgLatency,
 				ErrorRate:         errorRate,
 			},
-			Timestamp: time.Now(),
+			Timestamp: time.Now().Unix(),
 		}
 
 		m.lastMetrics = metrics
@@ -121,4 +121,13 @@ func GetCPUUsage() float64 {
 // GetTotalRequests 获取总请求数
 func (m *MetricsCollector) GetTotalRequests() int64 {
 	return atomic.LoadInt64(&m.totalRequests)
+}
+
+// Reset 重置指标
+func (m *MetricsCollector) Reset() {
+	atomic.StoreInt64(&m.totalConnections, 0)
+	atomic.StoreInt64(&m.activeConnections, 0)
+	atomic.StoreInt64(&m.totalRequests, 0)
+	atomic.StoreInt64(&m.totalErrors, 0)
+	atomic.StoreInt64(&m.totalLatency, 0)
 }

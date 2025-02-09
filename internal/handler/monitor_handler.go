@@ -37,7 +37,7 @@ func (h *MonitorHandler) HandleGetAPIMetrics(ctx context.Context, c *app.Request
 			"totalCalls": h.monitor.GetTotalAPICalls(),
 			"avgLatency": h.monitor.GetAverageLatency().Seconds(),
 			"errorRate":  getErrorRate(metrics),
-			"timestamp":  time.Now(),
+			"timestamp":  time.Now().Unix(),
 		},
 	}
 
@@ -65,13 +65,36 @@ func getErrorRate(metrics []*model.APIMetrics) float64 {
 
 // HandleGetResourceMetrics 获取资源指标
 func (h *MonitorHandler) HandleGetResourceMetrics(ctx context.Context, c *app.RequestContext) {
-	clientID := string(c.QueryArgs().Peek("clientId"))
+	// 从路径参数获取 clientId
+	clientID := c.Param("clientId")
+
+	log.Printf("📊 Getting resource metrics for client: %s", clientID)
+
 	metrics := h.monitor.GetResourceMetrics(clientID)
 	if metrics == nil {
 		c.JSON(consts.StatusNotFound, model.NewErrorResponse("未找到资源指标"))
 		return
 	}
-	c.JSON(consts.StatusOK, model.NewSuccessResponse(metrics))
+
+	// 构造响应
+	response := map[string]interface{}{
+		"metrics": metrics,
+		"summary": map[string]interface{}{
+			"cpuAvg":    calculateAverage(metrics.CPUUsage),
+			"memoryAvg": calculateAverage(float64(metrics.MemoryUsage)),
+			"qpsAvg":    calculateAverage(metrics.QPS),
+		},
+		"timestamp": time.Now().Unix(),
+	}
+
+	log.Printf("📊 Resource metrics found: %+v", metrics)
+
+	c.JSON(consts.StatusOK, model.NewSuccessResponse(response))
+}
+
+// 计算平均值辅助函数
+func calculateAverage(value float64) float64 {
+	return value
 }
 
 // HandleGetMetrics 获取性能指标

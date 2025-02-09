@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"log"
-	"sync"
 
 	"tiger-server/internal/service"
 
@@ -24,11 +23,16 @@ func PrepareConnection(conn netpoll.Connection) context.Context {
 }
 
 // HandleConnection 处理新的连接
-func HandleConnection(ctx context.Context, conn netpoll.Connection, connManager *sync.Map, natManager *service.NatManager, monitor *service.Monitor, metrics *service.MetricsCollector) error {
+func HandleConnection(ctx context.Context, conn netpoll.Connection,
+	connManager *service.ConnectionManager,
+	natManager *service.NatManager,
+	monitor *service.Monitor,
+	metrics *service.MetricsCollector) error {
+
 	remoteAddr := conn.RemoteAddr().String()
 
 	// 检查连接是否已存在
-	if client, ok := connManager.Load(remoteAddr); ok {
+	if client, ok := connManager.GetConnection(remoteAddr); ok {
 		// 如果连接存在，直接使用已有的连接处理请求
 		return client.(*Connection).OnRequest(ctx, conn)
 	}
@@ -48,20 +52,20 @@ func HandleConnection(ctx context.Context, conn netpoll.Connection, connManager 
 	connection.init()
 
 	// 保存连接
-	connManager.Store(remoteAddr, connection)
+	connManager.AddConnection(remoteAddr, connection)
 
 	// 设置连接参数
 	conn.SetReadTimeout(0) // 禁用读超时
 	conn.SetIdleTimeout(0) // 禁用空闲超时
 	conn.AddCloseCallback(func(connection netpoll.Connection) error {
 		log.Printf("🔌 Connection closed: %s", remoteAddr)
-		if client, ok := connManager.Load(remoteAddr); ok {
+		if client, ok := connManager.GetConnection(remoteAddr); ok {
 			if conn, ok := client.(*Connection); ok {
 				conn.metrics.RecordConnectionClose()
 				conn.Close()
 			}
 		}
-		connManager.Delete(remoteAddr)
+		connManager.RemoveConnection(remoteAddr)
 		return nil
 	})
 

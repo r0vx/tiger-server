@@ -3,7 +3,6 @@ package service
 import (
 	"fmt"
 	"sync"
-	"tiger-server/internal/model"
 )
 
 type TaskRegistry struct {
@@ -24,15 +23,15 @@ func GetInstance() *TaskRegistry {
 }
 
 // RegisterTask 注册任务
-func (tr *TaskRegistry) RegisterTask(record *model.InvokeRecord) {
+func (tr *TaskRegistry) RegisterTask(record *InvokeRecord) {
 	key := fmt.Sprintf("%s-%s-%d", record.ClientID, record.Group, record.SerialNumber)
 	tr.tasks.Store(key, record)
 }
 
 // RemoveTask 获取并删除任务记录
-func (tr *TaskRegistry) RemoveTask(key string) *model.InvokeRecord {
+func (tr *TaskRegistry) RemoveTask(key string) *InvokeRecord {
 	if value, ok := tr.tasks.LoadAndDelete(key); ok {
-		return value.(*model.InvokeRecord)
+		return value.(*InvokeRecord)
 	}
 	return nil
 }
@@ -41,7 +40,7 @@ func (tr *TaskRegistry) RemoveTask(key string) *model.InvokeRecord {
 func (tr *TaskRegistry) HandleResponse(clientID string, serialNumber uint64, response interface{}) {
 	key := fmt.Sprintf("%s-%d", clientID, serialNumber)
 	if value, ok := tr.tasks.Load(key); ok {
-		record := value.(*model.InvokeRecord)
+		record := value.(*InvokeRecord)
 		record.ResponseChan <- response
 		tr.tasks.Delete(key)
 	}

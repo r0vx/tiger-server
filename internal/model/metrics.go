@@ -4,11 +4,11 @@ import "time"
 
 // APIMetrics API 指标
 type APIMetrics struct {
-	APIName     string    `json:"apiName"`     // API 名称
-	CallCount   int64     `json:"callCount"`   // 调用次数
-	ErrorCount  int64     `json:"errorCount"`  // 错误次数
-	Latency     float64   `json:"latency"`     // 平均延迟（秒）
-	LastInvoked time.Time `json:"lastInvoked"` // 最后调用时间
+	APIName     string  `json:"apiName"`     // API 名称
+	CallCount   int64   `json:"callCount"`   // 调用次数
+	ErrorCount  int64   `json:"errorCount"`  // 错误次数
+	Latency     float64 `json:"latency"`     // 平均延迟（秒）
+	LastInvoked int64   `json:"lastInvoked"` // 最后调用时间，改为时间戳
 }
 
 // ResourceMetrics 资源使用指标
@@ -57,5 +57,5 @@ type BusinessMetrics struct {
 type PerformanceMetrics struct {
 	System    SystemMetrics   `json:"system"`    // 系统指标
 	Business  BusinessMetrics `json:"business"`  // 业务指标
-	Timestamp time.Time       `json:"timestamp"` // 采集时间
+	Timestamp int64           `json:"timestamp"` // 采集时间，改为时间戳
 }

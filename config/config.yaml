@@ -1,0 +1,16 @@
+server:
+  httpPort: 6602
+  tcpPort: 6600
+  host: "0.0.0.0"
+
+callback:
+  statusCallback: "http://127.0.0.1:9000/v2/callback"
+  timeout: 10s
+  defaultInterval: 30
+  maxInterval: 300
+  minInterval: 5
+  retryCount: 3
+  retryInterval: 2s
+
+monitor:
+  enable: true 

@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net/url"
 	"sync/atomic"
 	"tiger-server/internal/model"
 	"tiger-server/internal/service"
+	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
@@ -17,6 +17,7 @@ type HTTPHandler struct {
 	natManager *service.NatManager
 	monitor    *service.Monitor
 	roundRobin uint64 // 添加轮询计数器
+	requestID  uint64 // 添加请求ID计数器
 }
 
 // 在线设备信息
@@ -70,61 +71,116 @@ func (h *HTTPHandler) HandleGetClients(ctx context.Context, c *app.RequestContex
 	}))
 }
 
-// HandleInvoke 处理调用请求
+// HandleInvoke 处理调用请求 (支持 GET/POST)
 func (h *HTTPHandler) HandleInvoke(ctx context.Context, c *app.RequestContext) {
-	group := string(c.QueryArgs().Peek("group"))
-	action := string(c.QueryArgs().Peek("action"))
-	clientID := string(c.QueryArgs().Peek("clientId"))
+	startTime := time.Now() // 记录开始时间
 
-	// 构造参数
-	params := make(map[string]string)
-	c.QueryArgs().VisitAll(func(key, value []byte) {
-		k := string(key)
-		decodedValue, err := url.QueryUnescape(string(value))
-		if err != nil {
-			log.Printf("❌ Failed to decode parameter %s: %v", k, err)
-			decodedValue = string(value)
+	var (
+		group    string
+		clientID string
+		action   string
+		params   = make(map[string]string)
+	)
+
+	// 根据请求方法获取参数
+	switch string(c.Method()) {
+	case "GET":
+		// GET 参数处理
+		group = c.Query("group")
+		clientID = c.Query("clientId")
+		action = c.Query("action")
+
+		// 获取其他查询参数
+		c.QueryArgs().VisitAll(func(key, value []byte) {
+			if string(key) != "group" && string(key) != "action" && string(key) != "clientId" {
+				params[string(key)] = string(value)
+			}
+		})
+
+	case "POST":
+		// POST 参数处理
+		var req struct {
+			Group    string            `json:"group"`
+			ClientID string            `json:"clientId"`
+			Action   string            `json:"action"`
+			Params   map[string]string `json:"params"`
 		}
-		params[k] = decodedValue
-		log.Printf("📝 Parameter: %s = %s", k, decodedValue)
-	})
 
-	log.Printf("📦 Full parameters to send: %+v", params)
+		if err := c.BindJSON(&req); err != nil {
+			c.JSON(consts.StatusOK, model.NewErrorResponse("invalid request body"))
+			return
+		}
 
-	var client model.Connection
+		group = req.Group
+		clientID = req.ClientID
+		action = req.Action
+		params = req.Params
+
+	default:
+		c.JSON(consts.StatusOK, model.NewErrorResponse("method not allowed"))
+		return
+	}
+
+	// 验证必要参数
+	if group == "" || action == "" {
+		c.JSON(consts.StatusOK, model.NewErrorResponse("missing required parameters"))
+		return
+	}
+
+	// 验证客户端和组的关系
 	if clientID != "" {
-		// 如果指定了 clientId，优先使用指定的客户端
-		client = h.natManager.GetClientByID(clientID)
+		client := h.natManager.GetClientByID(clientID)
 		if client == nil {
-			c.JSON(consts.StatusNotFound, model.NewErrorResponse("指定的客户端未找到"))
+			c.JSON(consts.StatusOK, model.NewErrorResponse("client not found"))
 			return
 		}
-		log.Printf("🎯 Using specified client: %s", clientID)
-	} else {
-		// 使用轮询方式选择客户端
-		client = h.getNextClient(group)
-		if client == nil {
-			c.JSON(consts.StatusNotFound, model.NewErrorResponse("分组中没有可用设备"))
+
+		// 验证客户端是否属于指定组
+		status := client.GetStatus()
+		if status == nil || status.GroupID != group {
+			c.JSON(consts.StatusOK, model.NewErrorResponse(fmt.Sprintf(
+				"client %s does not belong to group %s", clientID, group)))
 			return
 		}
-		log.Printf("🔄 Round-robin selected client from group %s: %s", group, client.GetClientID())
+	}
+
+	// 获取客户端
+	client := h.natManager.GetClientByID(clientID)
+	if client == nil {
+		c.JSON(consts.StatusOK, model.NewErrorResponse("client not found"))
+		return
 	}
 
 	// 检查客户端状态
 	status := client.GetStatus()
 	if status == nil || !status.Online {
-		c.JSON(consts.StatusServiceUnavailable, model.NewErrorResponse("客户端不在线"))
+		log.Printf("❌ Client is offline: %s, last online: %d", clientID, status.LastOnlineTime)
+		c.JSON(consts.StatusOK, model.NewErrorResponse(fmt.Sprintf(
+			"client is offline, last online time: %s",
+			time.Unix(status.LastOnlineTime, 0).Format(time.RFC3339),
+		)))
 		return
 	}
+
+	// 记录调用信息
+	log.Printf("📝 Invoke request - Method: %s, Group: %s, Action: %s, ClientID: %s",
+		c.Method(), group, action, clientID)
+	log.Printf("📦 Parameters: %+v", params)
 
 	// 发送调用请求
 	response, err := client.SendInvoke(action, params, nil)
+
+	// 记录 API 调用指标
+	duration := time.Since(startTime)
+	h.monitor.RecordAPICall(action, duration, err)
+
 	if err != nil {
-		c.JSON(consts.StatusInternalServerError, model.NewErrorResponse(fmt.Sprintf("调用失败: %v", err)))
+		log.Printf("❌ Failed to send invoke: %v", err)
+		c.JSON(consts.StatusOK, model.NewErrorResponse(err.Error()))
 		return
 	}
 
-	c.JSON(consts.StatusOK, model.NewSuccessResponse(response))
+	c.JSON(consts.StatusOK, response)
 }
 
 // getNextClient 使用轮询方式获取下一个客户端

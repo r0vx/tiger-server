@@ -4,6 +4,7 @@ import (
 	"log"
 	"runtime"
 	"sync"
+	prometheus_metrics "tiger-server/internal/metrics"
 	"tiger-server/internal/model"
 	"time"
 )
@@ -33,15 +34,23 @@ func (m *Monitor) RecordAPICall(apiName string, duration time.Duration, err erro
 		APIName:     apiName,
 		CallCount:   0,
 		ErrorCount:  0,
-		LastInvoked: time.Now(),
+		LastInvoked: time.Now().Unix(),
 	})
 
 	metrics := value.(*model.APIMetrics)
 	metrics.CallCount++
-	metrics.LastInvoked = time.Now()
+	metrics.LastInvoked = time.Now().Unix()
+
+	// 添加 Prometheus API 调用总次数
+	prometheus_metrics.APICallsTotal.WithLabelValues(apiName).Inc()
+
+	// 添加 Prometheus API 调用延迟
+	prometheus_metrics.APILatency.WithLabelValues(apiName).Observe(duration.Seconds())
 
 	if err != nil {
 		metrics.ErrorCount++
+		// 添加 Prometheus API 错误总次数
+		prometheus_metrics.APIErrorsTotal.WithLabelValues(apiName).Inc()
 	}
 
 	// 更新延迟统计
@@ -130,7 +139,7 @@ func (m *Monitor) GetMetrics() *model.PerformanceMetrics {
 			RequestsPerSecond: m.GetQPS(),
 			AverageLatency:    m.GetAverageLatency(),
 		},
-		Timestamp: time.Now(),
+		Timestamp: time.Now().Unix(),
 	}
 }
 
